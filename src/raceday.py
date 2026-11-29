@@ -357,8 +357,11 @@ def bet_text(b: dict) -> str:
 
 
 def compute_plan(race: pd.DataFrame, snap: dict, coefs: dict, day_results: pd.DataFrame | None,
-                 results_ok: bool) -> dict:
-    """1レースの F の買い目。race は prep の対象の行（1頭1行）、snap は速報オッズ（realodds.load_race_odds）。"""
+                 results_ok: bool, debug: dict | None = None) -> dict:
+    """1レースの F の買い目。race は prep の対象の行（1頭1行）、snap は速報オッズ（realodds.load_race_odds）。
+
+    debug に dict を渡すと、途中の値（馬番・q・p・当日の傾向の項・組の確率・付け替える前の買い目）を入れる（v23 の照合用。
+    買い目・戻り値は変わらない）。"""
     race = race.copy()
     race["馬番"] = pd.to_numeric(race["馬番"], errors="coerce")
     win = snap.get("単勝", {})
@@ -389,6 +392,11 @@ def compute_plan(race: pd.DataFrame, snap: dict, coefs: dict, day_results: pd.Da
     Q = market.combo_probabilities(market.trifecta_tensor(q, g, d))
     k, m = plan_settings(coefs)
     plan = bets.mixed(P, Q, p, posts, margin=k, max_points=MAX_POINTS)
+    if debug is not None:
+        debug.update({"馬番": posts.copy(), "q": q.copy(), "p": np.asarray(p, dtype="float64").copy(),
+                      "項": terms.set_index("馬番").reindex(posts).reset_index() if results_ok else None,
+                      "P": P, "Q": Q, "γ": g, "δ": d, "予測": plan.predicted,
+                      "買い目": [(b.kind, tuple(int(x) for x in b.combo), int(b.stake)) for b in plan.bets]})
     # 目標を下げて選び直した場合（参考）。5万円の買い目より悪ければ、5万円の買い目でその目標に届く確率を使う（低い目標ほど低くならないように）
     reselect = {int(TARGET): plan.predicted}
     prev = plan.predicted
@@ -3492,6 +3500,19 @@ def main(argv: list[str] | None = None) -> int:
     q = sub.add_parser("decide-final", help="v19 最終の買い目を作る時刻（20分前か10分前か）を、結果を見る前に決めたルールで1回だけ決める（12月中旬）")
     q.add_argument("--rerun-reason", default=None, help="やり直すときだけ：直した実装のバグの説明")
     q.set_defaults(func=_cmd_decide_final)
+    q = sub.add_parser("parity", help="v23 本番の流れ（compute_plan）と検証の流れ（v9 の F）が同じ答えを出すか（記述だけ・平日に）")
+    q.add_argument("--years", default="2024,2025", help="対象の年（カンマ区切り。既定 2024,2025）")
+    q.add_argument("--n", type=int, default=300, help="平場・重賞それぞれ何レース（無作為。既定 300）")
+    q.add_argument("--seed", type=int, default=0)
+    q.add_argument("--calib-n", type=int, default=5000, help="較正の表に使う検証の平場のレース数（0 で全部。既定 5000）")
+    q.add_argument("--calib-all-years", action="store_true", help="較正の表も --years の年だけにする")
+    q.add_argument("--no-calibration", action="store_true", help="較正の表（検証の平場）を出さない")
+    q.add_argument("--folds", type=int, default=None, help=argparse.SUPPRESS)
+    q.add_argument("--rounds", type=int, default=predict.DEFAULT_ROUNDS, help=argparse.SUPPRESS)
+    q.set_defaults(func=lambda a: __import__("src.parity", fromlist=["x"]).run_parity(a))
+    q = sub.add_parser("parity-live", help="v23 本番で使った入力（速報の結果・脚質スコア・p）と確定データで作り直した入力を比べる（記述だけ）")
+    q.add_argument("--date", default=None, help="YYYYMMDD（カンマ区切り。既定は 10/31 からの全部の自動実行の日）")
+    q.set_defaults(func=lambda a: __import__("src.parity", fromlist=["x"]).run_parity_live(a))
     q = sub.add_parser("app-preview", help="v17 ウェブアプリの画面を、PC のブラウザで見る HTML に書き出す（シートには書かない）")
     q.add_argument("--date", default=None, help="YYYYMMDD：その日の保存した買い目から（省略すると各状態の見本）")
     q.add_argument("--now", default=None, help="この時刻の状態で（HHMM。--date と一緒に）")
