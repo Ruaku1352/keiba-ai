@@ -367,7 +367,8 @@ def _arrived(date: str, live: pd.DataFrame, at: datetime) -> pd.DataFrame:
     if col is None:
         return live
     first = t.drop_duplicates("レースID").set_index("レースID")[col]
-    ok = {rid for rid, v in first.items() if str(v) and str(v) <= at.strftime("%Y-%m-%d %H:%M:%S")}
+    # 「初めて取れた時刻」は時刻だけ（HH:MM:SS。その日の分）
+    ok = {rid for rid, v in first.items() if str(v) not in ("", "nan") and str(v)[-8:] <= at.strftime("%H:%M:%S")}
     return live.loc[live["レースID"].astype(str).isin(ok)]
 
 
