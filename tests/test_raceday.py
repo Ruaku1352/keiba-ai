@@ -418,7 +418,10 @@ def test_prep_live_from_entries_and_update(env, monkeypatch, capsys):
     assert prep["レース"] and all(pd.isna(t["着順"]) for t in prep["対象"])
     assert sum(t["脚質スコア"] is not None for t in prep["対象"]) > 0       # 過去の4角の位置から
     xml = (raceday.day_dir(date) / "task.xml")
-    assert raceday.main(["--data", str(env), "schedule", "--date", date]) == 0 and xml.exists()
+    # v21：Windows でも本物のタスクスケジューラ（schtasks）に触れないよう、Windows 以外の分岐（定義を保存するだけ）を通す
+    with monkeypatch.context() as mp:
+        mp.setattr(raceday.sys, "platform", "linux")
+        assert raceday.main(["--data", str(env), "schedule", "--date", date]) == 0 and xml.exists()
 
     snap = _snap(n=10)
     monkeypatch.setattr(raceday, "LiveSource", lambda d, data=None: FakeSource(snap))
@@ -1447,6 +1450,7 @@ def test_update_saves_plans_even_if_sheet_fails(root, monkeypatch, capsys):
         raise RuntimeError("シートの API が落ちた")
     monkeypatch.setattr(raceday, "write_sheet", boom)
     monkeypatch.setattr(raceday, "write_mobile", boom)
+    monkeypatch.setattr(raceday, "write_app", boom)          # v21：これが漏れていて、Windows では本物の「app_data」に書いていた
     assert raceday.main(["update", "--date", DATE, "--now", "1520", "--no-drift"]) == 0
     out = capsys.readouterr().out
     assert (raceday.day_dir(DATE) / "202605040511" / "final.json").exists()
@@ -1782,3 +1786,33 @@ def test_decide_final_rule_once(root, capsys):
     t.to_csv(raceday.practice_dir() / raceday.COMPARE10_PATH, index=False, encoding="utf-8-sig")
     raceday.main(["decide-final", "--rerun-reason", "テスト2"])
     assert raceday.decided_final_minutes() == 20
+
+
+
+# ---------------------------------------------------------------------------
+# v21：テストの守り（tests/conftest.py）が効いていること
+# ---------------------------------------------------------------------------
+def test_guard_stops_real_sheet_task_and_net(no_outside, root):
+    """差し替えずに本物へ行く呼び出しをすると、本物に行かずに止まり、記録される（記録はこのテストの最後に消す）。"""
+    import subprocess
+    import urllib.request
+    from src import config, sheets
+    with pytest.raises(RuntimeError, match="外のもの"):
+        raceday.write_app_data({"日付": "2026-11-01", "更新": "2026-11-01T15:20:00+09:00", "レース": []})
+    assert "sheets.load_settings（本物のシートの設定）" in no_outside
+    with pytest.raises(RuntimeError, match="外のもの"):
+        sheets.open_or_add_worksheet(None, "app_data")
+    with pytest.raises(RuntimeError, match="schtasks"):
+        raceday.install_task("20141231", {"レース": []})
+    with pytest.raises(RuntimeError, match="schtasks"):
+        subprocess.run(["schtasks", "/query"])
+    with pytest.raises(RuntimeError, match="ネット"):
+        urllib.request.urlopen("https://www.google.com")
+    assert raceday.net_time_utc() is None                   # 本番のコードは受け止める（でも記録は残る）
+    assert "urllib.request.urlopen（ネット）" in no_outside
+    assert not str(config.JV_DATA_DIR).startswith(str(raceday.REPO / "data"))   # 本物の data フォルダではない
+    # わざと偽物を渡すテストは今までどおり（run=…）
+    ran = []
+    r = raceday.remove_task("20141231", run=lambda cmd: ran.append(cmd) or subprocess.CompletedProcess(cmd, 0, "", ""))
+    assert ran and ran[0][0] == "schtasks"
+    no_outside.clear()                                      # 守りが効いたことを確かめたので、このテストは失敗にしない
