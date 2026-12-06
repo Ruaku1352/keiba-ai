@@ -391,7 +391,11 @@ def compute_plan(race: pd.DataFrame, snap: dict, coefs: dict, day_results: pd.Da
     P = market.trifecta_tensor(p, g, d)
     Q = market.combo_probabilities(market.trifecta_tensor(q, g, d))
     k, m = plan_settings(coefs)
-    plan = bets.mixed(P, Q, p, posts, margin=k, max_points=MAX_POINTS)
+    if fill_on(coefs):                                       # v24：--fill on のときだけ F'（15点で予算が余ったときだけ入れ替える）
+        from . import fill
+        plan = fill.mixed_fill(P, Q, p, posts, margin=k, max_points=MAX_POINTS, lower=fill.load_lower_table())
+    else:
+        plan = bets.mixed(P, Q, p, posts, margin=k, max_points=MAX_POINTS)
     if debug is not None:
         debug.update({"馬番": posts.copy(), "q": q.copy(), "p": np.asarray(p, dtype="float64").copy(),
                       "項": terms.set_index("馬番").reindex(posts).reset_index() if results_ok else None,
@@ -431,7 +435,22 @@ def compute_plan(race: pd.DataFrame, snap: dict, coefs: dict, day_results: pd.Da
             "届かない買い目": len(short), "足りない額の合計": int(sum(r["足りない額"] for r in short)),
             "オッズの発表": snap.get("発表", ""), "オッズの取得時刻": snap.get("取得時刻", ""),
             "オッズのデータ区分": snap.get("データ区分", ""), "オッズの出どころ": snap.get("出どころ", "速報"),
-            "γ": g, "δ": d}
+            "γ": g, "δ": d, "買い方": "F'（上限で余ったら入れ替え）" if fill_on(coefs) else "F",
+            "入れ替え": _fill_note(plan)}
+
+
+def fill_on(coefs: dict | None) -> bool:
+    """v24：係数の設定の「入れ替え」（freeze --fill on・prep --fill on）。既定は off（今の F）。"""
+    return bool((coefs or {}).get("入れ替え", False))
+
+
+def _fill_note(plan) -> dict | None:
+    f = getattr(plan, "fill", None)
+    if not f or not f.get("入れ替え"):
+        return None
+    return {"F の余り": f["余り（F）"], "F の予測": f["予測（F）"],
+            "外した": [f"{b.kind} {_combo_text(b.kind, b.combo)} {b.stake}円" for b in f["外した"]],
+            "入れた": [f"{b.kind} {_combo_text(b.kind, b.combo)} {b.stake}円" for b in f["入れた"]]}
 
 
 FINAL_MINUTES_RANGE = (5, 30)    # v19：最終の時刻（発走の何分前）に使える範囲
@@ -1934,13 +1953,17 @@ def _cmd_prep(args) -> int:
         if args.m is not None:
             p["係数"]["m"] = args.m
         write_json(day_dir(date) / "prep.json", p)
+    if args.fill is not None:                               # v24：練習の日だけ F'（入れ替え）を切り替える
+        p["係数"]["入れ替え"] = args.fill == "on"
+        write_json(day_dir(date) / "prep.json", p)
     if args.final_minutes is not None:                      # v19：練習の日だけ最終の時刻を変える
         p["係数"]["最終の分前"] = check_final_minutes(args.final_minutes)
         write_json(day_dir(date) / "prep.json", p)
     k, m = plan_settings(p["係数"])
     fb = final_minutes(p["係数"])
     print(f"最初の金額の余裕 k = {k:.2f}・付け替えの目標 m = {m:.2f}{'（今の既定）' if (k, m) == (MARGIN, 1.0) else ''}"
-          f"・最終は発走 {fb} 分前{'（今の既定）' if fb == FINAL_BEFORE else ''}")
+          f"・最終は発走 {fb} 分前{'（今の既定）' if fb == FINAL_BEFORE else ''}"
+          f"・買い方 {'F（今の既定）' if not fill_on(p['係数']) else 'F（15点で予算が余ったら入れ替え）'}")
     try:
         day_schedule(date, args.data)                     # v12：当日、全レースの20分前ごろのオッズを集めるための一覧
     except Exception as e:
@@ -3412,10 +3435,11 @@ def _cmd_freeze(args) -> int:
     k = args.k if args.k is not None else float(c.get("k", MARGIN))
     m = args.m if args.m is not None else float(c.get("m", 1.0))
     fb = check_final_minutes(args.final_minutes) if args.final_minutes is not None else final_minutes(c)
-    write_json(frozen_path(), {**c, "k": k, "m": m, "最終の分前": fb, "固定した日": datetime.now().strftime("%Y-%m-%d"),
-                               "元": src.name})
+    fl = (args.fill == "on") if args.fill is not None else fill_on(c)
+    write_json(frozen_path(), {**c, "k": k, "m": m, "最終の分前": fb, "入れ替え": fl,
+                               "固定した日": datetime.now().strftime("%Y-%m-%d"), "元": src.name})
     print(f"係数を固定しました（{src.name} → {frozen_path().name}。最初の金額の余裕 k = {k:.2f}・付け替えの目標 m = {m:.2f}・"
-          f"最終は発走 {fb} 分前）。"
+          f"最終は発走 {fb} 分前・買い方 {'F（15点で予算が余ったら入れ替え）' if fl else 'F'}）。"
           "これ以降の prep はこの係数を使います")
     return 0
 
@@ -3441,6 +3465,8 @@ def main(argv: list[str] | None = None) -> int:
     q.add_argument("--m", type=float, default=None, help="この日だけ付け替えの目標 m を変える（既定は固定した値か 1.00）")
     q.add_argument("--final-minutes", type=int, default=None,
                    help="この日だけ最終の買い目を作る時刻（発走の何分前）を変える（既定は固定した値か 20）")
+    q.add_argument("--fill", default=None, choices=["on", "off"],
+                   help="v24 この日だけ F'（15点で予算が余ったら入れ替え）を on/off（既定は固定した値か off）")
     q.set_defaults(func=_cmd_prep)
     q = sub.add_parser("update", help="当日：速報 → 当日の傾向 → 買い目 → シート（タスクスケジューラから）")
     q.add_argument("--date", default=None, help="YYYYMMDD（既定は今日）")
@@ -3495,6 +3521,7 @@ def main(argv: list[str] | None = None) -> int:
     q.add_argument("--k", type=float, default=None, help="最初の金額の余裕 k（既定 1.4）")
     q.add_argument("--m", type=float, default=None, help="付け替えの目標 m（5万円 × m。既定 1.00）")
     q.add_argument("--final-minutes", type=int, default=None, help="最終の買い目を作る時刻（発走の何分前。既定 20）")
+    q.add_argument("--fill", default=None, choices=["on", "off"], help="v24 F'（15点で予算が余ったら入れ替え）。既定 off（今の F）")
     q.set_defaults(func=_cmd_freeze)
     sub.add_parser("unfreeze", help="係数の固定をやめる").set_defaults(func=_cmd_unfreeze)
     q = sub.add_parser("decide-final", help="v19 最終の買い目を作る時刻（20分前か10分前か）を、結果を見る前に決めたルールで1回だけ決める（12月中旬）")

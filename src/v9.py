@@ -409,7 +409,7 @@ REBALANCE_K = (1.0, 1.1, 1.2, 1.3, 1.4)
 
 
 def f_plan_races(t: pd.DataFrame, payout: pd.DataFrame, disc_f: dict, kind: str, final_odds: dict,
-                 ks=(MARGIN,)) -> list[dict]:
+                 ks=(MARGIN,), fill: bool = False, lower: dict | None = None) -> list[dict]:
     """curse と同じ F の買い目（1レース1つ）を、最初の金額の余裕 k ごとに選び直す（確率の表はレースごとに1回だけ作る）。
 
     買い目ごとに確定オッズ（倍。無ければ None）と、当たったときの実際の払戻（100円あたり）。
@@ -439,7 +439,11 @@ def f_plan_races(t: pd.DataFrame, payout: pd.DataFrame, disc_f: dict, kind: str,
         index = {int(x): i for i, x in enumerate(posts)}
         plans = {}
         for k in ks:
-            plan = bets.mixed(P, Q, pf, posts, margin=k, max_points=MAX_POINTS)
+            if fill:                                         # v24：F'（15点で予算が余ったときだけ入れ替え）
+                from . import fill as fill_mod
+                plan = fill_mod.mixed_fill(P, Q, pf, posts, margin=k, max_points=MAX_POINTS, lower=lower)
+            else:
+                plan = bets.mixed(P, Q, pf, posts, margin=k, max_points=MAX_POINTS)
             if not plan.bets:
                 continue
             rows = []
@@ -692,8 +696,13 @@ def _rebalance_inputs(args, ks):
     graded = graded.loc[graded["レースID"].astype(str).isin(set(final_odds))]
     flat = flat.loc[flat["レースID"].astype(str).isin(set(final_odds))]
     clock.step(f"F の買い目を k {len(ks)} 通りで作り直し中（重賞 {graded['レースID'].nunique():,}・平場 {flat['レースID'].nunique():,} レース）...")
-    races = f_plan_races(graded, ds.payout_df, disc_f, "重賞", final_odds, ks) + \
-        f_plan_races(flat, ds.payout_df, disc_f, "平場", final_odds, ks)
+    fill, lower = bool(getattr(args, "fill", False)), None
+    if fill:
+        from . import fill as fill_mod
+        lower = fill_mod.load_lower_table()
+        clock.step("買い方は F'（15点で予算が余ったら入れ替え。v24 の決定）")
+    races = f_plan_races(graded, ds.payout_df, disc_f, "重賞", final_odds, ks, fill, lower) + \
+        f_plan_races(flat, ds.payout_df, disc_f, "平場", final_odds, ks, fill, lower)
     return races, samples, clock
 
 
@@ -796,6 +805,11 @@ def _cmd_rebalance_decide(args) -> int:
         print("k・m の決定はすでに行われています（やり直さない）:")
         print(prev.to_string(index=False))
         return 1
+    args.fill = decided_fill()                               # v24：F' に決めていたら、k・m も F' で試算する
+    if args.fill is None:
+        print("（F' にするかはまだ決めていない（`py -m src.v9 fill-decide`）。今の F で試算します）")
+    args.fill = bool(args.fill)
+    print("買い方: " + ("F'（15点で予算が余ったら入れ替え）" if args.fill else "F"))
     fb = raceday.decided_final_minutes()                     # v19：最終を10分前に決めていたら、10分前 → 確定 のずれで試算する
     args.drift_at = "10" if fb == 10 else "20"
     if fb is None:
@@ -816,7 +830,8 @@ def _cmd_rebalance_decide(args) -> int:
                                       drift_source=DECIDE_DRIFT_SOURCE, sampler_out=smp)
     c = decide_k_m(flat_table)
     lines = [f"平場：(k*, m*) = ({c['k*']:.1f}, {c['m*']:.2f})、m₁.₄ = {c['m1.4']:.2f}"]
-    row = {"実行日時": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "ずれの出どころ": DECIDE_DRIFT_SOURCE,
+    row = {"実行日時": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "買い方": "F'" if args.fill else "F",
+           "ずれの出どころ": DECIDE_DRIFT_SOURCE,
            "ずれの時刻": f"{args.drift_at}分前 → 確定",
            "k*": c["k*"], "m*": c["m*"], "m1.4": c["m1.4"], "やり直しの理由": args.rerun_reason or ""}
     sampler = None
@@ -856,6 +871,294 @@ def _cmd_rebalance_decide(args) -> int:
     return 0
 
 
+# ---------------------------------------------------------------------------
+# v24 案 F'：15点の上限で予算が余ったときだけ入れ替える（試算と、12/15 に1回だけの決定）
+# ---------------------------------------------------------------------------
+DIFF = "差（F' − F）"
+FP_REST = "余り（F'）"
+FILL_RULE = ("F' にするのは次の3つを全部満たすときだけ（結果を見る前に決めたもの。v24・12/6）："
+             "1. 平場（検証の全レース）で F' − F の熱い当たりの割合の差が正で、95% 区間の下限が 0 より上。"
+             "2. 重賞で1回だけ見て、F' − F の差が負でない（点推定で 0 以上）。"
+             "3. 平場のずれを入れた比べ方（--drift data --drift-source jusho と同じ入れ方）でも、F' − F の差が負でない（点推定で 0 以上）。"
+             "満たさなければ F のまま。やり直さない")
+
+
+def fill_decision_path():
+    return v9_dir() / "fill_decision.csv"
+
+
+def decided_fill() -> bool | None:
+    """fill-decide の決定（F' なら True、F なら False、まだなら None）。"""
+    p = fill_decision_path()
+    if not p.exists():
+        return None
+    t = pd.read_csv(p, encoding="utf-8-sig")
+    return bool(t["F' にする"].iloc[-1]) if not t.empty else None
+
+
+def _rows_of(plan, posts, index, T, wins) -> list[dict]:
+    rows = []
+    for x in plan.bets:
+        ix = [index[h] for h in x.combo]
+        fin = None
+        if T is not None:
+            v = T[x.kind][tuple(ix)] if x.kind in ("3連単", "3連複") else T[x.kind][ix[0], ix[1]]
+            fin = float(v) / 100 if np.isfinite(v) and v > 0 else None
+        key = tuple(sorted(x.combo)) if x.kind in ("3連複", "馬連") else tuple(x.combo)
+        rows.append({"券種": x.kind, "組": key, "金額": int(x.stake), "確定オッズ": fin,
+                     "実際の払戻": wins.get(x.kind, {}).get(key, 0.0)})
+    return rows
+
+
+def fill_races(t: pd.DataFrame, payout: pd.DataFrame, disc_f: dict, kind: str, final_odds: dict, lower: dict,
+               label: str = "", every: int = 2000) -> list[dict]:
+    """レースごとに F と F' の買い目（確定オッズがあれば買い目ごとに）・予測・余り。途中経過を出す。"""
+    import time as _time
+    from . import fill, realodds
+    t, starts = market.race_slices(t)
+    pay = payout.set_index("レースID")
+    out = []
+    n_race = len(starts) - 1
+    t0 = _time.perf_counter()
+    for i, (a, b) in enumerate(zip(starts[:-1], starts[1:])):
+        if every and i and i % every == 0:
+            el = _time.perf_counter() - t0
+            print(f"    [{label}] {i:,} / {n_race:,} レース（経過 {el / 60:.1f}分・残り約 {el / i * (n_race - i) / 60:.0f}分）", flush=True)
+        r = t.iloc[a:b]
+        rid, fold = r["レースID"].iloc[0], r["fold"].iloc[0]
+        q = r["市場確率"].to_numpy(dtype="float64")
+        pf = r["tilt3b"].to_numpy(dtype="float64")
+        posts = pd.to_numeric(r["馬番"], errors="coerce").to_numpy()
+        if rid not in pay.index or b - a < 4 or fold not in disc_f or not (np.isfinite(q).all() and (q > 0).all()
+                                                                            and np.isfinite(pf).all() and np.isfinite(posts).all()):
+            continue
+        wins = bets.winning_combos(pay.loc[rid])
+        if not wins["3連単"]:
+            continue
+        posts = posts.astype(int)
+        g, d, _ = disc_f[fold]
+        Q = market.combo_probabilities(market.trifecta_tensor(q, g, d))
+        P = market.trifecta_tensor(pf, g, d)
+        plan_f = bets.mixed(P, Q, pf, posts, margin=MARGIN, max_points=MAX_POINTS)
+        if not plan_f.bets:
+            continue
+        plan_x = fill.mixed_fill(P, Q, pf, posts, margin=MARGIN, max_points=MAX_POINTS, lower=lower, base=plan_f)
+        T = realodds.payout_tables(final_odds[str(rid)], posts) if str(rid) in final_odds else None
+        index = {int(x): j for j, x in enumerate(posts)}
+        rf, rx = _rows_of(plan_f, posts, index, T, wins), _rows_of(plan_x, posts, index, T, wins)
+        f = plan_x.fill
+        out.append({"区分": kind, "レースID": str(rid), "fold": fold, "確定オッズあり": T is not None,
+                    "上限で余り": bool(f["上限で余り"]), "余り（F）": int(f["余り（F）"]), "入れ替え": bool(f["入れ替え"]),
+                    "余り（F'）": int(bets.BUDGET - plan_x.invest),
+                    "F": {"買い目": rf, "予測": plan_f.predicted, "点数": len(rf), "投資": plan_f.invest},
+                    "F'": {"買い目": rx, "予測": plan_x.predicted, "点数": len(rx), "投資": plan_x.invest},
+                    "入れた": [f"{x.kind} {_ctext(x.kind, x.combo)} {x.stake:,}円（r の下側 {f['r の下側'].get((x.kind, x.combo), 1):.3f}）"
+                             for x in f.get("入れた", [])],
+                    "外した": [f"{x.kind} {_ctext(x.kind, x.combo)} {x.stake:,}円" for x in f.get("外した", [])]})
+    return out
+
+
+def _ctext(kind, combo) -> str:
+    from . import raceday
+    return raceday._combo_text(kind, combo)
+
+
+def _pay(rows) -> float:
+    return sum(r["金額"] * r["実際の払戻"] / 100 for r in rows)
+
+
+def fill_summary(races: list[dict]) -> pd.DataFrame:
+    """確定オッズでの比べ方（2）：区分ごと。"""
+    rows = []
+    for kind in dict.fromkeys(r["区分"] for r in races):
+        rs = [r for r in races if r["区分"] == kind]
+        n = len(rs)
+        hf = np.array([_pay(r["F"]["買い目"]) >= TARGET for r in rs])
+        hx = np.array([_pay(r["F'"]["買い目"]) >= TARGET for r in rs])
+        hitf = np.array([_pay(r["F"]["買い目"]) > 0 for r in rs])
+        hitx = np.array([_pay(r["F'"]["買い目"]) > 0 for r in rs])
+        cap = [r for r in rs if r["上限で余り"]]
+        tst = tri.paired_proportion_test(hx, hf)
+        lo, hi = tri.wilson_interval(int(hx.sum()), n)
+        rows.append({"区分": kind, "レース数": n, "上限で余りが出たレースの割合": len(cap) / n if n else np.nan,
+                     "余りの平均（そのレース）": float(np.mean([r["余り（F）"] for r in cap])) if cap else np.nan,
+                     "入れ替えたレースの割合": float(np.mean([r["入れ替え"] for r in rs])) if n else np.nan,
+                     "予測の達成確率 F（そのレース）": float(np.mean([r["F"]["予測"] for r in cap])) if cap else np.nan,
+                     "予測の達成確率 F'（そのレース）": float(np.mean([r["F'"]["予測"] for r in cap])) if cap else np.nan,
+                     "熱い当たりの割合 F": hf.mean(), "熱い当たりの割合 F'": hx.mean(), "F' の下限": lo, "F' の上限": hi,
+                     "差（F' − F）": tst["差"], "差の下限": tst["差下限"], "差の上限": tst["差上限"], "p値": tst["p値"],
+                     "F' だけ熱い": tst["xだけ"], "F だけ熱い": tst["yだけ"],
+                     "的中のうち届かず F": float((hitf & ~hf).sum() / max(hitf.sum(), 1)),
+                     "的中のうち届かず F'": float((hitx & ~hx).sum() / max(hitx.sum(), 1))})
+    return pd.DataFrame(rows)
+
+
+def fill_drift(races: list[dict], samples: pd.DataFrame | None, draws: int, seed: int) -> tuple[pd.DataFrame, pd.DataFrame, dict]:
+    """ずれを入れた比べ方（2b）：20分前のオッズ = 確定オッズ ÷ r（重賞 → 平場 → 仮の分布）で付け替え（m = 1.00）、実際の払戻で判定。
+
+    同じ回では、F と F' の同じ組に同じ r を引く。戻り値：(区分ごとの表, 券種 × 帯ごとの「確定でも届いた」割合, 引いた数)。
+    """
+    from . import fill, raceday
+    sampler = DriftSampler("data", samples, seed=seed, source=DECIDE_DRIFT_SOURCE)
+    use = [r for r in races if r["確定オッズあり"]]
+    out, reach = [], []
+    for kind in dict.fromkeys(r["区分"] for r in use):
+        rs = [r for r in use if r["区分"] == kind]
+        per = []
+        for j in range(draws):
+            res = {}
+            for name in ("F", "F'"):
+                hot, hit = [], []
+                for r in rs:
+                    rows = []
+                    for b in r[name]["買い目"]:
+                        pre = None
+                        if b["確定オッズ"]:
+                            pre = b["確定オッズ"] / sampler.draw(b["券種"], b["確定オッズ"], ((r["レースID"], j), b["券種"], b["組"]))
+                        rows.append({"金額": b["金額"], "本物のオッズ": pre, "b": b})
+                    raceday.rebalance(rows, target=TARGET)
+                    p_ = sum(x["金額"] * x["b"]["実際の払戻"] / 100 for x in rows)
+                    hot.append(p_ >= TARGET)
+                    hit.append(p_ > 0)
+                    for x in rows:
+                        if x["b"]["確定オッズ"] and x["本物のオッズ"]:
+                            reach.append({"区分": kind, "買い方": name, "券種": x["b"]["券種"], "帯": fill.band_of(x["本物のオッズ"]),
+                                          "確定でも届いた": x["金額"] * x["b"]["確定オッズ"] >= TARGET - 1e-6})
+                res[name] = (np.array(hot), np.array(hit))
+            hx, hf = res["F'"][0], res["F"][0]
+            tst = tri.paired_proportion_test(hx, hf)
+            per.append({"F": hf.mean(), "F'": hx.mean(), "差": tst["差"], "差下限": tst["差下限"], "差上限": tst["差上限"],
+                        "missF": float((res["F"][1] & ~hf).sum() / max(res["F"][1].sum(), 1)),
+                        "missX": float((res["F'"][1] & ~hx).sum() / max(res["F'"][1].sum(), 1))})
+        a = {k: float(np.mean([p_[k] for p_ in per])) for k in per[0]}
+        out.append({"区分": kind, "レース数": len(rs), "熱い当たりの割合 F": a["F"], "熱い当たりの割合 F'": a["F'"],
+                    "差（F' − F）": a["差"], "差の下限": a["差下限"], "差の上限": a["差上限"],
+                    "的中のうち届かず F": a["missF"], "的中のうち届かず F'": a["missX"], "回": draws})
+    rt = pd.DataFrame(reach)
+    if not rt.empty:
+        order = {k: i for i, k in enumerate(["馬連", "馬単", "3連複", "3連単"])}
+        band = {b_: i for i, b_ in enumerate(__import__("src.realodds", fromlist=["x"]).ODDS_BIN_LABELS)}
+        rt = rt.groupby(["区分", "買い方", "券種", "帯"], as_index=False).agg(買い目の数=("確定でも届いた", "size"),
+                                                                     確定でも届いた割合=("確定でも届いた", "mean"))
+        rt = rt.sort_values(["区分", "買い方", "券種", "帯"], key=lambda c: c.map(order) if c.name == "券種"
+                            else c.map(band) if c.name == "帯" else c).reset_index(drop=True)
+    return pd.DataFrame(out), rt, dict(sampler.used)
+
+
+def _fill_inputs(args, graded_too: bool):
+    from . import fill, realodds
+    clock = v8._Clock()
+    path = _drift_samples_path(args)
+    samples = pd.read_csv(path, encoding="utf-8-sig", compression="gzip") if path.exists() else None
+    lower = fill.lower_table(samples)
+    ds = v8._load(args, clock)
+    base = v8._oof(args, ds, "base")
+    merged, _, _ = v8.tilt_tables(args, ds, base)
+    folds = [f.name for f in v8._folds(args)][1:]
+    disc_f = v8.fold_discounts(merged, "市場確率", base.table)
+    flat = merged.loc[~merged["重賞"] & merged["fold"].isin(set(folds))]
+    if args.sample:
+        ids = flat["レースID"].drop_duplicates().sample(n=min(args.sample, flat["レースID"].nunique()), random_state=args.seed)
+        flat = flat.loc[flat["レースID"].isin(set(ids))]
+    tpath = v8.experiment.v8_dir() / "odds_targets.csv"
+    targets = pd.read_csv(tpath, dtype={"レースID": str}, encoding="utf-8-sig") if tpath.exists() else pd.DataFrame()
+    clock.step("確定オッズを読み込み中（取り直したレースだけ。ずれを入れた比べ方に使う）...")
+    final_odds = realodds.load_final_odds(set(targets["レースID"]), base=args.data) if not targets.empty else {}
+    clock.step(f"平場 {flat['レースID'].nunique():,} レースで F と F' を計算中（途中経過を出す）...")
+    races = fill_races(flat, ds.payout_df, disc_f, "平場", final_odds, lower, "平場")
+    if graded_too:
+        graded = graded_rows(merged, folds, args.until)
+        clock.step(f"重賞 {graded['レースID'].nunique():,} レースで F と F' を計算中 ...")
+        races += fill_races(graded, ds.payout_df, disc_f, "重賞", final_odds, lower, "重賞")
+    clock.step("完了\n")
+    return races, samples, lower, clock
+
+
+def _print_lower(lower: dict) -> None:
+    t = pd.DataFrame([{"券種": k, "帯": b, "r の下側（20% 点）": v[0], "出どころ": v[1], "サンプル数": v[2]}
+                      for (k, b), v in lower.items()])
+    print("入れ替えで入れる組の金額に使う r の下側（20% 点。重賞 → 平場 → 仮の分布 log r ~ 正規(0, 0.10) の 20% 点 = 0.919）:")
+    with pd.option_context("display.width", 200, "display.max_rows", 50):
+        print(t.to_string(index=False))
+
+
+def _fill_report(races, samples, lower, args, out_dir, show_graded: bool) -> dict:
+    summ = fill_summary(races)
+    _print_lower(lower)
+    print("\n=== 2. 確定オッズでの比べ方（F と F'。同じレースで。差の区間は 95%） ===")
+    v8._show(summ, pct=("割合", "下限", "上限", "差", "予測", "届かず"), money=("余り",))
+    print("\n--- 入れ替わった買い目の例 ---")
+    ex = [r for r in races if r["入れ替え"] and (show_graded or r["区分"] == "平場")][:5]
+    for r in ex:
+        fx = r["F'"]
+        print(f"  {r['区分']} {r['レースID']}：F 余り {r['余り（F）']:,}円・予測 {r['F']['予測']:.1%} → F' 余り "
+              f"{r[FP_REST]:,}円・予測 {fx['予測']:.1%}")
+        print(f"     外した: {' / '.join(r['外した'])}")
+        print(f"     入れた: {' / '.join(r['入れた'])}")
+    dr, reach, used = fill_drift([r for r in races if show_graded or r["区分"] == "平場"], samples, args.draws, args.seed)
+    print(f"\n=== 2b. ずれを入れた比べ方（--drift data --drift-source jusho と同じ入れ方・付け替え m = 1.00・{args.draws}回の平均。"
+          f"確定オッズを取り直したレースだけ） ===")
+    print("    引いた数: " + " / ".join(f"{k} {v:,}" for k, v in used.items()))
+    v8._show(dr, pct=("割合", "差", "下限", "上限", "届かず"))
+    print("\n--- 券種 × 帯（20分前のオッズ）ごとの、確定でも5万円に届いた買い目の割合 ---")
+    if not reach.empty:
+        piv = reach.pivot_table(index=["区分", "券種", "帯"], columns="買い方", values="確定でも届いた割合")
+        with pd.option_context("display.width", 200, "display.max_rows", 100):
+            print(piv.map(lambda v: "" if pd.isna(v) else f"{v:.1%}").to_string())
+    out_dir.mkdir(parents=True, exist_ok=True)
+    summ.to_csv(out_dir / "fill_summary.csv", index=False, encoding="utf-8-sig")
+    dr.to_csv(out_dir / "fill_drift.csv", index=False, encoding="utf-8-sig")
+    reach.to_csv(out_dir / "fill_reach.csv", index=False, encoding="utf-8-sig")
+    pd.DataFrame([{k: v for k, v in r.items() if k not in ("F", "F'")} | {"予測 F": r["F"]["予測"], "予測 F'": r["F'"]["予測"],
+                   "払戻 F": _pay(r["F"]["買い目"]), "払戻 F'": _pay(r["F'"]["買い目"])} for r in races]) \
+        .to_csv(out_dir / "fill_races.csv", index=False, encoding="utf-8-sig")
+    print(f"\n保存: {out_dir}（fill_summary・fill_drift・fill_reach・fill_races）")
+    return {"summary": summ, "drift": dr}
+
+
+def _cmd_fill_check(args) -> int:
+    print("※ 記述だけ（平場だけ。重賞は出さない。判断は fill-decide で1回だけ）。当日の自動実行・既定（F）は変えない")
+    races, samples, lower, _ = _fill_inputs(args, graded_too=False)
+    if not races:
+        print("比べられるレースがありません")
+        return 1
+    _fill_report(races, samples, lower, args, v9_dir() / "fill" / "check", show_graded=False)
+    return 0
+
+
+def _cmd_fill_decide(args) -> int:
+    prev = pd.read_csv(fill_decision_path(), encoding="utf-8-sig") if fill_decision_path().exists() else pd.DataFrame()
+    if not prev.empty and not args.rerun_reason:
+        print("F' の決定はすでに行われています（やり直さない）:")
+        print(prev.to_string(index=False))
+        return 1
+    print(f"ルール：{FILL_RULE}")
+    races, samples, lower, _ = _fill_inputs(args, graded_too=True)
+    res = _fill_report(races, samples, lower, args, v9_dir() / "fill" / "decide", show_graded=True)
+    s, d = res["summary"].set_index("区分"), res["drift"].set_index("区分")
+    c1 = "平場" in s.index and s.loc["平場", "差（F' − F）"] > 0 and s.loc["平場", "差の下限"] > 0
+    c2 = "重賞" in s.index and s.loc["重賞", "差（F' − F）"] >= 0
+    c3 = "平場" in d.index and d.loc["平場", "差（F' − F）"] >= 0
+    adopt = bool(c1 and c2 and c3)
+
+    def val(t, k, c):
+        return float(t.loc[k, c]) if k in t.index else float("nan")
+    print("\n■ 判定")
+    print(f"  1. 平場：差 {val(s, '平場', DIFF):+.2%}・95% 区間の下限 {val(s, '平場', '差の下限'):+.2%} → {'満たす' if c1 else '満たさない'}")
+    print(f"  2. 重賞：差 {val(s, '重賞', DIFF):+.2%} → {'満たす' if c2 else '満たさない'}")
+    print(f"  3. 平場・ずれあり：差 {val(d, '平場', DIFF):+.2%} → {'満たす' if c3 else '満たさない'}")
+    print("\n■ 決定：有馬記念は " + ("F'（15点で予算が余ったら入れ替え）" if adopt else "F のまま") + "。"
+          + ("このあとの `py -m src.v9 rebalance-decide` は F' で試算する。固定は `py -m src.raceday freeze … --fill on`" if adopt
+             else "固定は今までどおり（--fill は付けない）"))
+    row = {"実行日時": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+           "平場の差": val(s, "平場", "差（F' − F）"), "平場の下限": val(s, "平場", "差の下限"),
+           "重賞の差": val(s, "重賞", "差（F' − F）"), "平場ずれありの差": val(d, "平場", "差（F' − F）"),
+           "F' にする": adopt, "やり直しの理由": args.rerun_reason or ""}
+    pd.concat([prev, pd.DataFrame([row])], ignore_index=True).to_csv(fill_decision_path(), index=False, encoding="utf-8-sig")
+    print(f"  記録: {fill_decision_path()}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="py -m src.v9")
     parser.add_argument("--data", default=None, help="JV-Data CSV の場所（既定: data/jvlink）")
@@ -884,6 +1187,17 @@ def main(argv: list[str] | None = None) -> int:
     q.add_argument("--seed", type=int, default=0, help="乱数の種（既定 0）")
     q.add_argument("--k", default="1.4", help="最初の金額の余裕 k（カンマ区切り。例 1.0,1.1,1.2,1.3,1.4。1.4 は必ず入る）")
     q.set_defaults(func=_cmd_rebalance)
+    for name, func, hlp in [("fill-check", _cmd_fill_check, "v24 F' と F の試算（平場だけ。記述だけ）"),
+                            ("fill-decide", _cmd_fill_decide, "v24 12/15 に1回だけ：F' にするかを決める（平場・重賞・平場のずれあり）")]:
+        q = sub.add_parser(name, help=hlp)
+        q.add_argument("--until", default=UNTIL)
+        q.add_argument("--sample", type=int, default=0, help="平場から何レース（0 で検証の全レース。既定 0）")
+        q.add_argument("--draws", type=int, default=5, help="ずれを入れた比べ方で r を引く回数（既定 5）")
+        q.add_argument("--seed", type=int, default=0)
+        q.add_argument("--drift-at", default="20", choices=["20", "10"], help=argparse.SUPPRESS)
+        if name == "fill-decide":
+            q.add_argument("--rerun-reason", default=None, help="やり直すときだけ：直した実装のバグの説明")
+        q.set_defaults(func=func)
     q = sub.add_parser("rebalance-decide", help="v13 12月中旬に1回だけ：集めたずれのデータで k・m を決める（平場で選び、必要なら重賞で確かめる）")
     q.add_argument("--until", default=UNTIL)
     q.add_argument("--draws", type=int, default=10)
