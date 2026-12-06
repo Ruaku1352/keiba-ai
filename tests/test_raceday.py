@@ -411,10 +411,17 @@ def test_prep_live_from_entries_and_update(env, monkeypatch, capsys):
         ent[rt] = x
     for rt in ("RA", "SE"):
         pd.concat([raw[rt], ent[rt]], ignore_index=True).to_csv(env / f"{rt}.csv", index=False, encoding="utf-8-sig")
+    # v21b：prep の予備の買い目（前の晩のオッズで F）も偽物のオッズで（前は prep のときだけ本物の JV-Link に取りに行っていた）
+    snap = _snap(n=10)
+    monkeypatch.setattr(raceday, "LiveSource", lambda d, data=None, **k: FakeSource(snap))
     assert raceday.main(["--data", str(env), "prep", "--date", date]) == 0
     out = capsys.readouterr().out
     assert "準備を保存しました" in out and "係数: β" in out
     prep = raceday.read_json(raceday.day_dir(date) / "prep.json")
+    for r in prep["レース"]:                                                # 予備の買い目が、偽物のオッズで F として作られた
+        bk = raceday.read_json(raceday.day_dir(date) / r["レースID"] / "backup.json")
+        assert bk and bk["作り方"].startswith("前の晩のオッズ") and bk["買い目"]["点数"] <= raceday.MAX_POINTS
+        assert {b["馬番"][0] for b in bk["買い目"]["買い目"]} <= set(snap["単勝"])
     assert prep["レース"] and all(pd.isna(t["着順"]) for t in prep["対象"])
     assert sum(t["脚質スコア"] is not None for t in prep["対象"]) > 0       # 過去の4角の位置から
     xml = (raceday.day_dir(date) / "task.xml")
@@ -423,11 +430,13 @@ def test_prep_live_from_entries_and_update(env, monkeypatch, capsys):
         mp.setattr(raceday.sys, "platform", "linux")
         assert raceday.main(["--data", str(env), "schedule", "--date", date]) == 0 and xml.exists()
 
-    snap = _snap(n=10)
-    monkeypatch.setattr(raceday, "LiveSource", lambda d, data=None: FakeSource(snap))
     post = raceday.post_time(date, prep["レース"][0]["発走時刻"])
     hhmm = f"{post - timedelta(minutes=20):%H%M}"
+    # v21b：update の最後の「20分前・10分前ごろのオッズ集め」も偽物の取り込みで（前は本物の JV-Link に取りに行っていた）
+    got = []
+    monkeypatch.setattr(raceday, "collect_drift_odds", lambda d, now, data=None, at="20", **k: got.append(at) or {"レース": 0})
     assert raceday.main(["--data", str(env), "update", "--date", date, "--now", hhmm, "--no-sheet"]) == 0
+    assert got == ["20", "10"]
     out = capsys.readouterr().out
     rid = prep["レース"][0]["レースID"]
     assert (raceday.day_dir(date) / rid / "final.json").exists()

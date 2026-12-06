@@ -15,7 +15,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import numpy as np
 import pandas as pd
@@ -23,6 +23,7 @@ import pandas as pd
 from . import bets, market, raceday, realodds
 
 KIND_ORDER = list(bets.KINDS)
+ODDS_WINDOW_SEC = 120          # v22b：保存した取得時刻から、この秒数までに取った版（同じ回の実行の版）
 
 
 def _parse_combo(spec: str) -> tuple[str, tuple]:
@@ -123,23 +124,46 @@ def rebuild(date: str, rid: str, at: str, data_dir=None) -> dict:
     targets = pd.DataFrame(prep["対象"])
     targets["レースID"] = targets["レースID"].astype(str)
     race = targets.loc[targets["レースID"] == rid].copy()
-    # オッズ：その時刻までに取った版（あとから取った確定オッズは使わない）
+    # オッズ：v22b：保存した買い目に記録してある取得時刻の版をそのまま使う（その回の実行で、作成時刻の数秒あとに取った版）。
+    # 券種ごとの版の取得時刻が数秒ずれることがあるので、取得時刻から OODS_WINDOW_SEC 秒までを見る（次の回は 10 分後なので入らない）。
+    # 記録が無い古い買い目だけ、作成時刻までに取った版を探す（v22 の探し方）
     odir = realodds.odds.odds_dir(data_dir) / "rt" / date
-    snap = realodds.load_race_odds(odir, rid, before=saved["作成時刻"]) if odir.exists() else None
+    got_at = str(saved.get("オッズの取得時刻") or "")
+    try:
+        until = (datetime.strptime(got_at[:19], "%Y-%m-%d %H:%M:%S") + timedelta(seconds=ODDS_WINDOW_SEC)).strftime("%Y-%m-%d %H:%M:%S")
+        how = f"保存した買い目の取得時刻 {got_at[11:19]} の版"
+    except ValueError:
+        until, how = saved["作成時刻"], f"作成時刻 {saved['作成時刻'][11:19]} までに取った版（取得時刻の記録が無い）"
+    snap = realodds.load_race_odds(odir, rid, before=until) if odir.exists() else None
     if snap is None:
-        raise SystemExit(f"{saved['作成時刻']} までに取った速報オッズが {odir} にありません")
+        raise SystemExit(f"{until} までに取った速報オッズが {odir} にありません")
     if "0B31" in str(saved.get("オッズの出どころ", "")):
         for k in realodds.KIND_TYPES:
             snap.pop(k, None)
-    if str(snap.get("取得時刻", "")) != str(saved.get("オッズの取得時刻", "")):
-        notes.append(f"オッズの取得時刻が違う（保存 {saved.get('オッズの取得時刻')} ／ 作り直し {snap.get('取得時刻')}）")
-    # 当日の結果：その時刻までに届いていたレース（result_times.csv の「初めて取れた時刻」）。版はその日の最後のもの
+    if got_at and str(snap.get("取得時刻", "")) != got_at:
+        notes.append(f"オッズの取得時刻が違う（保存 {got_at} ／ 作り直し {snap.get('取得時刻')}）")
+    if saved.get("オッズの発表") and str(snap.get("発表", "")) != str(saved.get("オッズの発表")):
+        notes.append(f"オッズの発表時刻が違う（保存 {saved.get('オッズの発表')} ／ 作り直し {snap.get('発表')}）")
+    # 当日の結果：v22b：記録があれば、その回で使ったレース（使ったレース）だけ。記録が無ければ、その時刻までに届いていたレース
+    # （result_times.csv の「初めて取れた時刻」）。どちらも版はその日の最後のもの
     day, ok = None, bool(saved.get("当日の結果を使えた", True))
     rt = ddir / "rt_results"
+    used_how = ""
     if ok and (rt / "RA.csv").exists() and (rt / "SE.csv").exists():
-        from . import parity
         day = raceday.day_results_from_raw(raceday.load_rt_results(rt), date)
-        day = parity._arrived(date, day, made)
+        if "使ったレース" in saved and not day.empty:
+            nums = {int(str(x).rstrip("R")) for x in saved["使ったレース"]}
+            jyo = str(race["競馬場コード"].iloc[0]) if "競馬場コード" in race.columns else str(rid)[4:6]
+            rid_s = day["レースID"].astype(str)
+            keep = rid_s.str[4:6].eq(str(rid)[4:6]) & rid_s.str[-2:].astype(int).isin(nums)
+            if "競馬場コード" in day.columns:
+                keep = day["競馬場コード"].astype(str).eq(jyo) & rid_s.str[-2:].astype(int).isin(nums)
+            day = day.loc[keep.to_numpy()]
+            used_how = "保存した買い目の「使ったレース」"
+        else:
+            from . import parity
+            day = parity._arrived(date, day, made)
+            used_how = "作成時刻までに届いていたレース（使ったレースの記録が無い）"
     elif ok:
         notes.append("速報の結果（rt_results）が無い。当日の傾向を作り直せない")
     dbg: dict = {}
@@ -154,7 +178,8 @@ def rebuild(date: str, rid: str, at: str, data_dir=None) -> dict:
     if not same:
         notes.append("速報の結果は、あとから同じレースの版が更新されることがある（その時刻の版は残っていない）。4角の位置などが変わると当日の傾向が変わる")
     return {"保存": saved, "作り直し": plan, "debug": dbg, "snap": snap, "prep": prep, "race": race, "一致": same,
-            "予測の差": abs(float(saved["予測の達成確率"]) - dbg["予測"]), "メモ": notes, "作成時刻": made}
+            "予測の差": abs(float(saved["予測の達成確率"]) - dbg["予測"]), "メモ": notes, "作成時刻": made,
+            "オッズの選び方": how, "当日の結果の選び方": used_how}
 
 
 def _key(kind: str, horses) -> tuple:
@@ -312,7 +337,8 @@ def why_one(date: str, rid: str, at: str, specs, data_dir) -> dict:
           f" {'最終' if at == 'final' else '仮'}（{sv['作成時刻'][11:16]} 作成・発走 {sv.get('発走', '')}） ########")
     print(f"0. 作り直しの確認：保存した買い目と {'一致' if r['一致'] else '!!! 一致しない !!!'}"
           f"（予測の達成確率の差 {r['予測の差']:.2e}。保存 {sv['予測の達成確率']:.2%}）。"
-          f"入力：オッズ {r['snap'].get('取得時刻', '')}（発表 {r['snap'].get('発表', '')}）・当日の傾向に使ったレース "
+          f"入力：オッズ {r['snap'].get('取得時刻', '')}（発表 {r['snap'].get('発表', '')}。{r['オッズの選び方']}）・"
+          f"当日の結果は{r['当日の結果の選び方'] or 'なし'}・当日の傾向に使ったレース "
           f"{'・'.join(r['作り直し']['使ったレース']) or 'なし'}・{r['作り直し']['確率の出し方']}")
     for n in r["メモ"]:
         print(f"   メモ: {n}")

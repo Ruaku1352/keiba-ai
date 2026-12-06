@@ -92,3 +92,59 @@ def test_prov_final_summary(env, capsys):
     t = pd.read_csv(raceday.raceday_dir() / "prov_vs_final.csv", dtype={"レースID": str}, encoding="utf-8-sig")
     assert set(t["レースID"]) == set(ids) and "通算" in out
     assert (t["共通の組"] <= t[["仮の点数", "最終の点数"]].min(axis=1)).all()
+
+
+def test_why_uses_odds_version_recorded_in_saved_plan(env, capsys):
+    """v22b：本番の回はオッズを作成時刻の数秒あとに取る。why はその版（保存した取得時刻）で作り直す。"""
+    from datetime import timedelta
+    from src import odds, realodds, trackbias
+    ds, date, ids = _live_day(env)
+    prep = raceday.read_json(raceday.day_dir(date) / "prep.json")
+    r0 = prep["レース"][0]
+    rid = str(r0["レースID"])
+    for f in ("latest.json", "provisional.json", "final.json"):
+        (raceday.day_dir(date) / rid / f).unlink(missing_ok=True)
+    rr = ds.race_result
+    race = rr.loc[rr["レースID"].astype(str) == rid].sort_values("馬番")
+    posts = race["馬番"].astype(int).to_numpy()
+    base = race["単勝オッズ"].astype(float).to_numpy()
+    post = raceday.post_time(date, r0["発走時刻"])
+    t_run = post - timedelta(minutes=20)
+
+    def write(label, when, mult):
+        w = odds.OddsWriter(odds.odds_dir(env) / "rt" / date, label=label)
+        o = base * mult
+        w.add(odds.OddsRecord("O1", rid, date, "1", 20200101, f"{when:%m%d%H%M}", posts.astype(np.int32),
+                              np.round(o * 10).astype(np.int32), np.ones(len(posts), np.int16)),
+              fetched_at=f"{when:%Y-%m-%d %H:%M:%S}")
+        w.flush()
+    rng = np.random.default_rng(0)
+    write("runA", t_run + timedelta(seconds=2), np.exp(rng.normal(0, 0.4, len(posts))))   # その回で取った版（作成時刻の2秒あと）
+
+    class LiveLatest:                                   # 本番と同じ：その時点で保存してある一番新しい版
+        timing: dict = {}
+
+        def fetch_results(self, now):
+            d = raceday.day_results_from_raw(raceday.load_rt_results(raceday.day_dir(date) / "rt_results"), date)
+            start = trackbias.start_minutes(d["発走時刻"])
+            return d.loc[(start <= now.hour * 60 + now.minute - 20).to_numpy()], True, "速報"
+
+        def fetch_odds(self, keys, now):
+            return ""
+
+        def odds(self, r, now):
+            return realodds.load_race_odds(odds.odds_dir(env) / "rt" / date, r)
+    raceday.run_once({**prep, "レース": [r0]}, LiveLatest(), t_run, log=lambda *a: None)
+    fin = raceday.read_json(raceday.day_dir(date) / rid / "final.json")
+    assert fin["オッズの取得時刻"] == f"{t_run + timedelta(seconds=2):%Y-%m-%d %H:%M:%S}"
+    write("runB", t_run + timedelta(minutes=10), np.exp(rng.normal(0, 0.4, len(posts))))   # 次の回の版（使ってはいけない）
+    r = why.rebuild(date, rid, "final", env)
+    assert r["snap"]["取得時刻"] == fin["オッズの取得時刻"] and r["一致"] and r["予測の差"] < 1e-12
+    assert not [n for n in r["メモ"] if "取得時刻" in n]
+    assert "保存した買い目の取得時刻" in r["オッズの選び方"] and "使ったレース" in r["当日の結果の選び方"]
+    # 取得時刻の記録が無い古い買い目は、作成時刻までに取った版（v22 の探し方）
+    old = dict(fin)
+    old.pop("オッズの取得時刻")
+    raceday.write_json(raceday.day_dir(date) / rid / "final.json", old)
+    r2 = why.rebuild(date, rid, "final", env)
+    assert r2["snap"]["取得時刻"] < fin["オッズの取得時刻"] and "記録が無い" in r2["オッズの選び方"]

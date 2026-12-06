@@ -82,12 +82,19 @@ def no_outside(monkeypatch, tmp_path_factory):
     monkeypatch.setattr(subprocess, "run", run)
     monkeypatch.setattr(subprocess, "Popen", popen)
 
-    # JV-Link の COM の生成（Windows で pywin32 があるときだけ。無ければ本番のコードが ImportError で止まる）
+    # JV-Link の COM の生成。v21b：pywin32 が無い環境（Linux）でも、偽物の win32com を入れて同じ守りを効かせる
+    # （v21 のままでは Linux だと ImportError で止まり、Windows でだけ本物の JV-Link に行くテストを見つけられなかった）
+    dispatch = guard("win32com.client.Dispatch（JV-Link）")
     try:
         import win32com.client  # noqa: F401
-        monkeypatch.setattr(win32com.client, "Dispatch", guard("win32com.client.Dispatch（JV-Link）"))
+        monkeypatch.setattr(win32com.client, "Dispatch", dispatch)
     except Exception:
-        pass
+        w32 = types.ModuleType("win32com")
+        client = types.ModuleType("win32com.client")
+        client.Dispatch = dispatch
+        w32.client = client
+        monkeypatch.setitem(sys.modules, "win32com", w32)
+        monkeypatch.setitem(sys.modules, "win32com.client", client)
 
     # ネット
     monkeypatch.setattr(urllib.request, "urlopen", guard("urllib.request.urlopen（ネット）"))
