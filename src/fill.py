@@ -142,3 +142,19 @@ def mixed_fill(P: np.ndarray, Q: dict, p: np.ndarray, posts: np.ndarray, budget:
                  "入れた": [bet_of(c, stakes[c]) for c in added],
                  "r の下側": {(bet_of(c, 0).kind, bet_of(c, 0).combo): float(rlo[c]) for c in added}}
     return cand
+
+
+def hit_lower_reference(samples: pd.DataFrame | None, q: float = LOWER_Q) -> pd.DataFrame:
+    """v26 の追記（参考・決定にも当日の金額にも使わない）：実際に当たった組の r の下側（20% 点）を、区分 × 券種 × 帯で。"""
+    if samples is None or samples.empty or "当たり" not in samples.columns:
+        return pd.DataFrame()
+    h = samples.loc[samples["当たり"].astype(bool)]
+    if h.empty:
+        return pd.DataFrame()
+    rows = []
+    for (grp, kind, band), g in h.groupby(["区分", "券種", "帯"]):
+        allg = samples.loc[(samples["区分"] == grp) & (samples["券種"] == kind) & (samples["帯"] == band), "r"]
+        rows.append({"区分": grp, "券種": kind, "帯": band, "当たった組": len(g),
+                     "当たった組の r の 20% 点": float(np.quantile(g["r"].astype(float), q)),
+                     "全部の組の r の 20% 点": float(np.quantile(allg.astype(float), q)) if len(allg) else np.nan})
+    return pd.DataFrame(rows)

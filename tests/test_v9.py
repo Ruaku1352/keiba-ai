@@ -281,14 +281,21 @@ def test_cli_rebalance_k_and_decide(v8_env, capsys):
     samples = pd.DataFrame({"日付": "20261101", "レースID": "x", "区分": "平場", "券種": "馬連", "帯": "10〜50倍",
                             "r": np.full(40, 0.95)})
     samples.to_csv(raceday.drift_samples_path(), index=False, encoding="utf-8-sig", compression="gzip")
+    # v26：当たった組の印が無い古いサンプルでは決めない（drift を流し直すよう出す）
+    with pytest.raises(SystemExit, match="当たり"):
+        v9.main(["--data", str(v8_env), "--rounds", "10", "rebalance-decide", "--draws", "1"])
+    capsys.readouterr()
+    samples.assign(当たり=[True] * 5 + [False] * 35, 払戻あり=True).to_csv(raceday.drift_samples_path(), index=False,
+                                                                     encoding="utf-8-sig", compression="gzip")
     assert v9.main(["--data", str(v8_env), "--rounds", "10", "rebalance-decide", "--draws", "1"]) == 0
     out = capsys.readouterr().out
     assert "■ 決定：k = " in out and "freeze --k" in out
     first = out[out.index("ずれの出どころ"):]                                        # v18：最初に出どころと引いた数
-    assert first.startswith("ずれの出どころ: --drift-source jusho") and "重賞 0 / 平場 " in first
+    assert first.startswith("ずれの出どころ: --drift-source jusho-hit") and "重賞 0 / 平場 " in first
+    assert "当たった組のずらし幅" in first
     assert first.index("引いた数") < first.index("ルール") < first.index("■ 決定")
     log = pd.read_csv(v8_env.parent / "v9" / "rebalance_decision.csv", encoding="utf-8-sig")
-    assert log["ずれの出どころ"].iloc[0] == "jusho" and log["引いた数（平場）"].iloc[0] > 0 and log["引いた数（重賞）"].iloc[0] == 0
+    assert log["ずれの出どころ"].iloc[0] == "jusho-hit" and log["引いた数（平場）"].iloc[0] > 0 and log["引いた数（重賞）"].iloc[0] == 0
     assert v9.main(["--data", str(v8_env), "--rounds", "10", "rebalance-decide", "--draws", "1"]) == 1   # 1回だけ
     assert "すでに行われています" in capsys.readouterr().out
 
@@ -338,3 +345,57 @@ def test_drift_samples_path_follows_final_minutes():
     assert v9._drift_samples_path(SimpleNamespace(drift_at="10")) == raceday.drift10_samples_path()
     assert v9._drift_samples_path(SimpleNamespace(drift_at="20")) == raceday.drift_samples_path()
     assert v9._drift_samples_path(SimpleNamespace()) == raceday.drift_samples_path()
+
+
+
+# ---------------------------------------------------------------------------
+# v26：当たった組の r を「当たった組の分布」から引く（jusho-hit）
+# ---------------------------------------------------------------------------
+def _hit_samples(hit_shift: float, n=400, seed=0, base=0.08, sd=0.15):
+    """平場と重賞の 3連複・10〜50倍。当たった組は log r が hit_shift だけ低い。"""
+    rng = np.random.default_rng(seed)
+    rows = []
+    for grp in ("平場", "重賞"):
+        for i in range(n):
+            hit = i % 5 == 0
+            lr = rng.normal(base, sd) + (hit_shift if hit else 0.0)
+            for kind in ("馬連", "馬単", "3連複", "3連単"):
+                rows.append({"区分": grp, "券種": kind, "帯": "10〜50倍", "r": float(np.exp(lr)), "当たり": hit, "払戻あり": True})
+    return pd.DataFrame(rows)
+
+
+def test_jusho_hit_shifts_only_hits():
+    s0 = _hit_samples(0.0)
+    s1 = _hit_samples(-0.3)
+    a = v9.DriftSampler("data", s1, seed=3, source="jusho")
+    b = v9.DriftSampler("data", s1, seed=3, source="jusho-hit")
+    key = ("R1", 0, "3連複", (1, 2, 3))
+    assert b.draw("3連複", 20.0, key) == a.draw("3連複", 20.0, key)               # 当たらなかった組は jusho のまま
+    rb = b.draw("3連複", 20.0, ("R2", 0, "3連複", (1, 2, 3)), hit=True)
+    ra = a.draw("3連複", 20.0, ("R2", 0, "3連複", (1, 2, 3)), hit=True)          # jusho は hit を見ない
+    d, level, n = b.shift[("3連複", "10〜50倍")]
+    assert level == "セル" and n >= 30 and d < -0.2 and rb == pytest.approx(ra * np.exp(d))
+    assert b.used["当たり：セルのずらし"] == 1
+    sh = b.shift_table()
+    assert {"使ったずらし幅", "使った単位", "重賞で測った差（参考・決定には使わない）"} <= set(sh.columns)
+    z = v9.DriftSampler("data", s0, seed=3, source="jusho-hit")                 # 当たった組が下がらなければ、ほぼずらさない
+    assert abs(z.shift[("3連複", "10〜50倍")][0]) < 0.06
+    # 当たった組が少ないセルは券種、それも足りなければ全部まとめた差
+    few = s1.loc[~((s1["券種"] == "馬単") & s1["当たり"] & (s1.index % 7 != 0))]
+    c = v9.DriftSampler("data", few, seed=1, source="jusho-hit")
+    assert c.shift[("馬単", "10〜50倍")][1] in ("券種", "全部")
+    with pytest.raises(SystemExit, match="当たり"):
+        v9.DriftSampler("data", s1.drop(columns=["当たり"]), source="jusho-hit")
+
+
+def test_lower_hit_r_picks_larger_m():
+    """当たった組の r を下げると、平場で選ばれる m は大きくなる（下がる分を余裕で補う）。"""
+    from src import fill  # noqa: F401
+    races = _races_k(n=400, seed=5)
+    picks = {}
+    for shift in (0.0, -0.4):
+        samples = _hit_samples(shift, base=0.10, sd=0.02)
+        table, _, _ = v9.kxm_summary(races, "data", 2, 0, samples, ks=(1.0, 1.4), drift_source="jusho-hit")
+        c = v9.decide_k_m(table)
+        picks[shift] = c["m1.4"]
+    assert picks[-0.4] > picks[0.0]

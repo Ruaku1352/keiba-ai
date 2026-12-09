@@ -471,10 +471,15 @@ def _band(odds: float) -> str:
     return realodds.ODDS_BIN_LABELS[i]
 
 
-DRIFT_SOURCES = ("all", "jusho")
+DRIFT_SOURCES = ("all", "jusho", "jusho-hit")
 DRIFT_SOURCE_LABELS = {"all": "全部のサンプル（区分を問わない）",
-                       "jusho": "重賞のサンプル（足りない組は平場、平場も足りなければ仮の分布）"}
-DRIFT_USED_KEYS = {"all": ("集めたデータ", "仮の分布"), "jusho": ("重賞", "平場", "仮の分布")}
+                       "jusho": "重賞のサンプル（足りない組は平場、平場も足りなければ仮の分布）",
+                       "jusho-hit": "当たらなかった組は jusho のまま。当たった組は jusho で引いた log r を、平場で測った"
+                                    "「当たった組 − 全部の組」の log r の中央値の差だけずらす（v26）"}
+DRIFT_USED_KEYS = {"all": ("集めたデータ", "仮の分布"), "jusho": ("重賞", "平場", "仮の分布"),
+                   "jusho-hit": ("重賞", "平場", "仮の分布", "当たり：セルのずらし", "当たり：券種のずらし",
+                                 "当たり：全部のずらし", "当たり：ずらしなし")}
+HIT_SHIFT_LEVELS = ("セル", "券種", "全部")
 
 
 class DriftSampler:
@@ -494,6 +499,8 @@ class DriftSampler:
         self.seed = seed
         self.rng = np.random.default_rng(seed)
         self.groups: dict = {}                    # 出どころ → {(券種, 帯): log r}
+        self.shift: dict = {}                     # v26：(券種, 帯) → (ずらし幅, どの単位, 平場の当たった組の数)
+        self.shift_rows: list = []
         if mode == "data" and samples is not None and not samples.empty:
             if source == "all":
                 self.groups["集めたデータ"] = self._groups(samples)
@@ -502,10 +509,60 @@ class DriftSampler:
                     raise SystemExit("ずれのサンプルに「区分」（重賞・平場）がありません。`py -m src.raceday drift` を流し直してください")
                 for name in ("重賞", "平場"):
                     self.groups[name] = self._groups(samples.loc[samples["区分"] == name])
-        self.order = [k for k in DRIFT_USED_KEYS[source] if k != "仮の分布"]
+                if source == "jusho-hit":
+                    if "当たり" not in samples.columns:
+                        raise SystemExit("ずれのサンプルに「当たり」（実際に当たった組か）がありません。"
+                                         "月曜の fetch のあとに `py -m src.raceday drift` を流し直してください（v26）")
+                    self._build_shift(samples)
+        self.order = [k for k in DRIFT_USED_KEYS[source] if k not in ("仮の分布",) and not k.startswith("当たり")]
         self.used = {k: 0 for k in DRIFT_USED_KEYS[source]}
         self.cells: dict = {}                     # (券種, 帯) → {出どころ: 引いた数}
         self._cache: dict = {}
+
+    def _build_shift(self, samples: pd.DataFrame) -> None:
+        """平場で、当たった組と全部の組の log r の中央値の差（セル → 券種 → 全部。当たった組が 30 個以上の単位）。"""
+        s = samples.loc[samples.get("払戻あり", pd.Series(True, index=samples.index)).astype(bool)].copy()
+        s["lr"] = np.log(s["r"].astype("float64"))
+        s["当たり"] = s["当たり"].astype(bool)
+        flat, graded = s.loc[s["区分"] == "平場"], s.loc[s["区分"] == "重賞"]
+
+        def delta(g):
+            h = g.loc[g["当たり"], "lr"]
+            return (float(h.median() - g["lr"].median()), int(len(h))) if len(h) else (float("nan"), 0)
+        d_all, n_all = delta(flat)
+        by_kind = {k: delta(g) for k, g in flat.groupby("券種")}
+        cells = sorted(set(map(tuple, s[["券種", "帯"]].drop_duplicates().to_numpy())))
+        for kind, band in cells:
+            g = flat.loc[(flat["券種"] == kind) & (flat["帯"] == band)]
+            dc, nc = delta(g) if not g.empty else (float("nan"), 0)
+            dk, nk = by_kind.get(kind, (float("nan"), 0))
+            if nc >= MIN_DRIFT_SAMPLES:
+                use, level = dc, "セル"
+            elif nk >= MIN_DRIFT_SAMPLES:
+                use, level = dk, "券種"
+            elif n_all > 0:
+                use, level = d_all, "全部"
+            else:
+                use, level = 0.0, "ずらしなし"
+            self.shift[(kind, band)] = (use, level, nc)
+            gg = graded.loc[(graded["券種"] == kind) & (graded["帯"] == band)]
+            dg, ng = delta(gg) if not gg.empty else (float("nan"), 0)
+            self.shift_rows.append({"券種": kind, "帯": band, "平場の当たった組": nc, "平場のずらし幅（セル）": dc,
+                                    "券種のずらし幅": dk, "券種の当たった組": nk, "全部のずらし幅": d_all, "全部の当たった組": n_all,
+                                    "使ったずらし幅": use, "使った単位": level,
+                                    "重賞の当たった組（参考）": ng, "重賞で測った差（参考・決定には使わない）": dg})
+        self.shift_all = (d_all, n_all)
+
+    def shift_table(self) -> pd.DataFrame:
+        """v26：どのセルで、どのずらし幅を使ったか（重賞で測った差は参考）。"""
+        from . import realodds
+        t = pd.DataFrame(self.shift_rows)
+        if t.empty:
+            return t
+        kinds = ["馬連", "馬単", "3連複", "3連単"]
+        t["_k"] = t["券種"].map(lambda x: kinds.index(x) if x in kinds else 99)
+        t["_b"] = t["帯"].map(lambda x: realodds.ODDS_BIN_LABELS.index(x) if x in realodds.ODDS_BIN_LABELS else 99)
+        return t.sort_values(["_k", "_b"]).drop(columns=["_k", "_b"]).reset_index(drop=True)
 
     @staticmethod
     def _groups(samples: pd.DataFrame) -> dict:
@@ -515,7 +572,21 @@ class DriftSampler:
                 out[(k, b)] = np.log(g["r"].to_numpy(dtype="float64"))
         return out
 
-    def draw(self, kind: str, final_odds: float, key=None) -> float:
+    def draw(self, kind: str, final_odds: float, key=None, hit: bool = False) -> float:
+        """hit：実際に当たった組か（jusho-hit のときだけ効く。当たった組は引いた r を exp(ずらし幅) 倍する）。"""
+        base = self._draw_base(kind, final_odds, key)
+        if self.source != "jusho-hit" or not hit:
+            return base
+        cell = (kind, _band(final_odds))
+        d, level, _ = self.shift.get(cell, (self.shift_all[0] if getattr(self, "shift_all", (0, 0))[1] else 0.0,
+                                            "全部" if getattr(self, "shift_all", (0, 0))[1] else "ずらしなし", 0))
+        if key is None or ("当たり", key) not in self._cache:
+            self.used[f"当たり：{level}のずらし" if level != "ずらしなし" else "当たり：ずらしなし"] += 1
+            if key is not None:
+                self._cache[("当たり", key)] = True
+        return float(base * np.exp(d))
+
+    def _draw_base(self, kind: str, final_odds: float, key=None) -> float:
         if key is not None and key in self._cache:
             return self._cache[key]
         rng = self.rng if key is None else np.random.default_rng([self.seed, zlib.crc32(repr(key).encode())])
@@ -528,7 +599,7 @@ class DriftSampler:
                 name = src
                 break
         self.used[name] += 1
-        self.cells.setdefault(cell, {k: 0 for k in self.used})[name] += 1
+        self.cells.setdefault(cell, {k: 0 for k in self.used if not k.startswith("当たり")})[name] += 1
         r = float(np.exp(lr[rng.integers(len(lr))])) if lr is not None else float(np.exp(rng.normal(0.0, ASSUMED_LOG_SD)))
         if key is not None:
             self._cache[key] = r
@@ -558,7 +629,7 @@ def simulate_bets(rows_in: list[dict], m: float | None, sampler: DriftSampler | 
         pre = None
         if b["確定オッズ"]:
             k = None if key is None else (key, b["券種"], b.get("組"))
-            pre = b["確定オッズ"] / (sampler.draw(b["券種"], b["確定オッズ"], k) if sampler else 1.0)
+            pre = b["確定オッズ"] / (sampler.draw(b["券種"], b["確定オッズ"], k, hit=bool(b.get("実際の払戻"))) if sampler else 1.0)
         rows.append({"金額": b["金額"], "本物のオッズ": pre})
     goal = TARGET * (m if m is not None else 1.0)
     moved = raceday.rebalance(rows, target=goal) if m is not None else {"点数": 0, "回した金額": 0}
@@ -778,10 +849,24 @@ def _print_cells(sampler: DriftSampler) -> None:
     print("  券種 × 帯ごとに引いた数（帯は確定オッズの帯で代わりにしている）:")
     with pd.option_context("display.width", 200, "display.max_rows", 200):
         print("    " + t.to_string(index=False).replace("\n", "\n    ") if not t.empty else "    （なし）")
+    if sampler.source == "jusho-hit":
+        sh = sampler.shift_table()
+        print("  v26 当たった組のずらし幅（log r。平場で「当たった組 − 全部の組」の中央値の差。当たった組が 30 個未満のセルは券種、"
+              "それも足りなければ全部まとめた差。重賞で測った差は参考で、決定には使わない）:")
+        if sh.empty:
+            print("    （当たりの記録が無いので、ずらしていない）")
+        else:
+            show = sh.copy()
+            for c in show.columns:
+                if "ずらし幅" in c or "差" in c:
+                    show[c] = show[c].map(lambda v: "" if pd.isna(v) else f"{v:+.3f}")
+            with pd.option_context("display.width", 300, "display.max_rows", 200, "display.max_columns", 20):
+                print("    " + show.to_string(index=False).replace("\n", "\n    "))
 
 
-DECIDE_DRIFT_SOURCE = "jusho"          # v18（11/18）：実データのずれでの試算を1回も回す前に決めた
+DECIDE_DRIFT_SOURCE = "jusho-hit"      # v18（11/18）で jusho、v26（12/9）で jusho-hit に。どちらも rebalance-decide・fill-decide を1回も回す前に決めた
 DECIDE_RULE = ("試算するレースは平場、ずれ（r）は重賞のサンプルから（券種 × 帯の重賞が 30 個未満なら平場、平場も足りなければ仮の分布。v18）。"
+               "実際に当たった組は、引いた log r を平場で測った「当たった組 − 全部の組」の中央値の差だけずらす（v26。12/9）。"
                "平場・ずれありで熱い当たりの割合が一番高い (k*, m*) と、k = 1.4 の中で一番高い m₁.₄ を選ぶ。"
                "k* = 1.4 なら k は変えず m = m*。k* < 1.4 なら重賞で (k*, m*) と (1.4, m₁.₄) を対応のある比較で1回だけ比べ、"
                "差の 95% 区間の下限が 0 を超えたら (k*, m*)、超えなければ (1.4, m₁.₄)")
@@ -993,7 +1078,7 @@ def fill_summary(races: list[dict]) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-def fill_drift(races: list[dict], samples: pd.DataFrame | None, draws: int, seed: int) -> tuple[pd.DataFrame, pd.DataFrame, dict]:
+def fill_drift(races: list[dict], samples: pd.DataFrame | None, draws: int, seed: int) -> tuple:
     """ずれを入れた比べ方（2b）：20分前のオッズ = 確定オッズ ÷ r（重賞 → 平場 → 仮の分布）で付け替え（m = 1.00）、実際の払戻で判定。
 
     同じ回では、F と F' の同じ組に同じ r を引く。戻り値：(区分ごとの表, 券種 × 帯ごとの「確定でも届いた」割合, 引いた数)。
@@ -1014,7 +1099,8 @@ def fill_drift(races: list[dict], samples: pd.DataFrame | None, draws: int, seed
                     for b in r[name]["買い目"]:
                         pre = None
                         if b["確定オッズ"]:
-                            pre = b["確定オッズ"] / sampler.draw(b["券種"], b["確定オッズ"], ((r["レースID"], j), b["券種"], b["組"]))
+                            pre = b["確定オッズ"] / sampler.draw(b["券種"], b["確定オッズ"], ((r["レースID"], j), b["券種"], b["組"]),
+                                                                 hit=bool(b["実際の払戻"]))
                         rows.append({"金額": b["金額"], "本物のオッズ": pre, "b": b})
                     raceday.rebalance(rows, target=TARGET)
                     p_ = sum(x["金額"] * x["b"]["実際の払戻"] / 100 for x in rows)
@@ -1042,7 +1128,7 @@ def fill_drift(races: list[dict], samples: pd.DataFrame | None, draws: int, seed
                                                                      確定でも届いた割合=("確定でも届いた", "mean"))
         rt = rt.sort_values(["区分", "買い方", "券種", "帯"], key=lambda c: c.map(order) if c.name == "券種"
                             else c.map(band) if c.name == "帯" else c).reset_index(drop=True)
-    return pd.DataFrame(out), rt, dict(sampler.used)
+    return pd.DataFrame(out), rt, dict(sampler.used), sampler
 
 
 def _fill_inputs(args, graded_too: bool):
@@ -1095,10 +1181,21 @@ def _fill_report(races, samples, lower, args, out_dir, show_graded: bool) -> dic
               f"{r[FP_REST]:,}円・予測 {fx['予測']:.1%}")
         print(f"     外した: {' / '.join(r['外した'])}")
         print(f"     入れた: {' / '.join(r['入れた'])}")
-    dr, reach, used = fill_drift([r for r in races if show_graded or r["区分"] == "平場"], samples, args.draws, args.seed)
-    print(f"\n=== 2b. ずれを入れた比べ方（--drift data --drift-source jusho と同じ入れ方・付け替え m = 1.00・{args.draws}回の平均。"
-          f"確定オッズを取り直したレースだけ） ===")
+    from . import fill as fill_mod
+    ref = fill_mod.hit_lower_reference(samples)
+    print("\n（参考・来年の見直し用。決定にも当日の金額にも使わない）実際に当たった組の r の 20% 点（区分 × 券種 × 帯）:")
+    if ref.empty:
+        print("    （当たりの記録が無い。`py -m src.raceday drift` を流し直すと出る）")
+    else:
+        with pd.option_context("display.width", 200, "display.max_rows", 100):
+            print("    " + ref.to_string(index=False).replace("\n", "\n    "))
+    dr, reach, used, smp = fill_drift([r for r in races if show_graded or r["区分"] == "平場"], samples, args.draws, args.seed)
+    print(f"\n=== 2b. ずれを入れた比べ方（--drift data --drift-source {DECIDE_DRIFT_SOURCE} と同じ入れ方・付け替え m = 1.00・"
+          f"{args.draws}回の平均。確定オッズを取り直したレースだけ） ===")
+    print(f"    ずれの入れ方: {DRIFT_SOURCE_LABELS[DECIDE_DRIFT_SOURCE]}")
     print("    引いた数: " + " / ".join(f"{k} {v:,}" for k, v in used.items()))
+    if smp.source == "jusho-hit":
+        _print_cells(smp)
     v8._show(dr, pct=("割合", "差", "下限", "上限", "届かず"))
     print("\n--- 券種 × 帯（20分前のオッズ）ごとの、確定でも5万円に届いた買い目の割合 ---")
     if not reach.empty:
@@ -1180,7 +1277,8 @@ def main(argv: list[str] | None = None) -> int:
                    help="ずれあり の r：assumed=仮の分布（既定）/ data=raceday drift で集めたデータ / none=ずれなしだけ")
     q.add_argument("--drift-source", default="all", choices=list(DRIFT_SOURCES),
                    help="--drift data のときの r の出どころ：all=全部のサンプル（既定・今までの動き）/ "
-                        "jusho=重賞のサンプル（券種 × 帯の重賞が 30 個未満なら平場、平場も足りなければ仮の分布。rebalance-decide はこれ）")
+                        "jusho=重賞のサンプル（券種 × 帯の重賞が 30 個未満なら平場、平場も足りなければ仮の分布）/ "
+                        "jusho-hit=jusho ＋ 当たった組は平場で測った下がり方だけずらす（v26。rebalance-decide・fill-decide はこれ）")
     q.add_argument("--drift-at", default="20", choices=["20", "10"],
                    help="v19：--drift data のときのずれの時刻（20=20分前ごろ → 確定・既定 / 10=10分前ごろ → 確定）")
     q.add_argument("--draws", type=int, default=10, help="ずれありで r を引く回数（平均を出す。既定 10）")

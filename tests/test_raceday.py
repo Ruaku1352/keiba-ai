@@ -1825,3 +1825,23 @@ def test_guard_stops_real_sheet_task_and_net(no_outside, root):
     r = raceday.remove_task("20141231", run=lambda cmd: ran.append(cmd) or subprocess.CompletedProcess(cmd, 0, "", ""))
     assert ran and ran[0][0] == "schtasks"
     no_outside.clear()                                      # 守りが効いたことを確かめたので、このテストは失敗にしない
+
+
+# ---------------------------------------------------------------------------
+# v26 A：当たった組の印と、当たった組・全部の組の r の表
+# ---------------------------------------------------------------------------
+def test_mark_hits_and_hit_table():
+    pairs = pd.DataFrame({
+        "レースID": ["R1"] * 4 + ["R2"] * 2, "区分": "平場", "券種": ["3連複", "3連複", "馬単", "馬単", "3連複", "馬連"],
+        "組": ["3-1-2", "1-2-4", "2-1", "1-2", "1-2-3", "1-2"], "帯": "10〜50倍",
+        "r": [0.8, 1.1, 0.9, 1.2, 1.0, 1.0], "確定でも届く": [False, True, False, True, True, True]})
+    payout = pd.DataFrame({"レースID": ["R1"], "3連複組番一覧": ["010203"], "3連複払戻一覧": ["1500"],
+                           "馬単組番一覧": ["0201"], "馬単払戻一覧": ["900"]})
+    t = raceday.mark_hits(pairs, payout)
+    assert list(t["当たり"]) == [True, False, True, False, False, False]          # 3連複は並びを問わない・馬単は順番どおり
+    assert list(t["払戻あり"]) == [True] * 4 + [False] * 2                         # R2 は払戻がまだ無い
+    ht = raceday.hit_table(t, "20分前")
+    row = ht.loc[(ht["券種"] == "3連複") & (ht["20分前のオッズの帯"] == "10〜50倍")].iloc[0]
+    assert row["全部の組"] == 2 and row["当たった組"] == 1                         # 払戻の無い R2 は数えない
+    assert row["中央値の差（当たり − 全部）"] == pytest.approx(np.log(0.8) - np.median(np.log([0.8, 1.1])))
+    assert set(raceday.SAMPLE_COLUMNS) <= set(t.assign(日付="x", グレード="").columns)

@@ -2497,6 +2497,95 @@ def drift10_samples_path() -> Path:
     return raceday_dir() / "drift10_samples.csv.gz"
 
 
+SAMPLE_COLUMNS = ["日付", "レースID", "区分", "グレード", "券種", "帯", "組", "r", "当たり", "払戻あり"]
+
+
+def mark_hits(pairs: pd.DataFrame, payout: pd.DataFrame | None) -> pd.DataFrame:
+    """v26：組ごとに「実際に当たった組か」（払戻 HR の当たり組。同着なら複数）と「そのレースの払戻があったか」。"""
+    t = pairs.copy()
+    if t.empty:
+        t["当たり"], t["払戻あり"] = pd.Series(dtype=bool), pd.Series(dtype=bool)
+        return t
+    hits, have = set(), set()
+    if payout is not None and not payout.empty:
+        pay = payout.set_index("レースID")
+        for rid in t["レースID"].astype(str).unique():
+            if rid not in pay.index:
+                continue
+            have.add(rid)
+            row = pay.loc[rid]
+            row = row.iloc[0] if isinstance(row, pd.DataFrame) else row
+            for kind, d in bets.winning_combos(row).items():
+                for c in d:
+                    hits.add((rid, kind, "-".join(str(int(x)) for x in c)))
+
+    def key(r):
+        h = [int(x) for x in str(r["組"]).split("-")]
+        if r["券種"] in ("馬連", "3連複"):
+            h = sorted(h)
+        return (str(r["レースID"]), r["券種"], "-".join(map(str, h)))
+    t["当たり"] = [key(r) in hits for _, r in t.iterrows()] if hits else False
+    t["払戻あり"] = t["レースID"].astype(str).isin(have)
+    return t
+
+
+def hit_table(pairs: pd.DataFrame, label: str = "20分前") -> pd.DataFrame:
+    """v26 A：区分 × 券種 × 帯ごとに、実際に当たった組と全部の組の log r（中央値・平均）と差。払戻のあるレースだけ。"""
+    t = pairs.loc[pairs["払戻あり"].astype(bool)] if "払戻あり" in pairs.columns else pairs.iloc[0:0]
+    rows = []
+    if t.empty:
+        return pd.DataFrame()
+    t = t.assign(lr=np.log(t["r"].astype("float64")))
+    for (grp, kind, band), g in t.groupby(["区分", "券種", "帯"], sort=False):
+        h = g.loc[g["当たり"].astype(bool)]
+        rows.append({"時刻": label, "区分": grp, "券種": kind, f"{label}のオッズの帯": band, "全部の組": len(g), "当たった組": len(h),
+                     "log r の中央値（全部）": float(g["lr"].median()), "log r の中央値（当たり）": float(h["lr"].median()) if len(h) else np.nan,
+                     "中央値の差（当たり − 全部）": float(h["lr"].median() - g["lr"].median()) if len(h) else np.nan,
+                     "log r の平均（全部）": float(g["lr"].mean()), "log r の平均（当たり）": float(h["lr"].mean()) if len(h) else np.nan,
+                     "平均の差（当たり − 全部）": float(h["lr"].mean() - g["lr"].mean()) if len(h) else np.nan,
+                     "確定でも届く割合（当たり）": float(h["確定でも届く"].mean()) if len(h) else np.nan,
+                     "確定でも届く割合（全部）": float(g["確定でも届く"].mean())})
+    for (grp, kind), g in t.groupby(["区分", "券種"], sort=False):            # 券種ごとまとめ
+        h = g.loc[g["当たり"].astype(bool)]
+        rows.append({"時刻": label, "区分": grp, "券種": kind, f"{label}のオッズの帯": "（全部の帯）", "全部の組": len(g), "当たった組": len(h),
+                     "log r の中央値（全部）": float(g["lr"].median()), "log r の中央値（当たり）": float(h["lr"].median()) if len(h) else np.nan,
+                     "中央値の差（当たり − 全部）": float(h["lr"].median() - g["lr"].median()) if len(h) else np.nan,
+                     "log r の平均（全部）": float(g["lr"].mean()), "log r の平均（当たり）": float(h["lr"].mean()) if len(h) else np.nan,
+                     "平均の差（当たり − 全部）": float(h["lr"].mean() - g["lr"].mean()) if len(h) else np.nan,
+                     "確定でも届く割合（当たり）": float(h["確定でも届く"].mean()) if len(h) else np.nan,
+                     "確定でも届く割合（全部）": float(g["確定でも届く"].mean())})
+    order = {k: i for i, k in enumerate(realodds.KIND_TYPES)}
+    band = {b: i for i, b in enumerate([*realodds.ODDS_BIN_LABELS, "（全部の帯）"])}
+    out = pd.DataFrame(rows)
+    bc = f"{label}のオッズの帯"
+    return out.sort_values(["区分", "券種", bc], key=lambda c: c.map(order) if c.name == "券種" else c.map(band) if c.name == bc
+                           else c).reset_index(drop=True)
+
+
+def _load_payout(data_dir) -> pd.DataFrame | None:
+    try:
+        raw = jvmap.load_raw(data_dir, record_types=("HR",))
+        return jvmap.prepare_payout(raw["HR"])
+    except Exception as e:
+        print(f"  （払戻 HR を読めませんでした。当たった組の印は付けません: {type(e).__name__}: {e}）")
+        return None
+
+
+def _show_hits(ht: pd.DataFrame, label: str) -> None:
+    print(f"\n=== v26 A：実際に当たった組と全部の組の r（確定 ÷ {label}）。払戻のあるレースだけ ===")
+    if ht.empty:
+        print("（当たった組の印がありません）")
+        return
+    s = ht.copy()
+    for c in s.columns:
+        if "log r" in c or "差" in c:
+            s[c] = s[c].map(lambda v: "" if pd.isna(v) else f"{v:+.3f}")
+        elif "割合" in c:
+            s[c] = s[c].map(lambda v: "" if pd.isna(v) else f"{v:.1%}")
+    with pd.option_context("display.width", 320, "display.max_columns", 30, "display.max_rows", 300):
+        print(s.to_string(index=False))
+
+
 def _cmd_drift(args) -> int:
     pairs = drift_pairs(args.data, args.since)
     if pairs.empty:
@@ -2513,15 +2602,22 @@ def _cmd_drift(args) -> int:
     n = pairs.drop_duplicates("レースID")["区分"].value_counts().to_dict()
     print("    レース数: " + " / ".join(f"{k} {v}" for k, v in n.items()))
     t.to_csv(raceday_dir() / "drift_table.csv", index=False, encoding="utf-8-sig")
-    pairs[["日付", "レースID", "区分", "グレード", "券種", "帯", "r"]].to_csv(drift_samples_path(), index=False,
-                                                                     encoding="utf-8-sig", compression="gzip")
+    payout = _load_payout(args.data)
+    pairs = mark_hits(pairs, payout)                     # v26：当たった組の印（rebalance-decide・fill-decide の jusho-hit が使う）
+    ht = hit_table(pairs, "20分前")
+    _show_hits(ht, "20分前")
+    ht.to_csv(raceday_dir() / "drift_hit_table.csv", index=False, encoding="utf-8-sig")
+    pairs[SAMPLE_COLUMNS].to_csv(drift_samples_path(), index=False, encoding="utf-8-sig", compression="gzip")
     print(f"\n保存: {raceday_dir() / 'drift_table.csv'}・{drift_samples_path()}（py -m src.v9 rebalance --drift data で使う）")
     p10 = drift_pairs(args.data, args.since, at="10")
     if p10.empty:
         print("\n（10分前ごろのオッズはまだありません。v19 から当日の自動実行で data\\jvlink\\odds\\rt_drift10 に集めます）")
         return 0
-    p10[["日付", "レースID", "区分", "グレード", "券種", "帯", "r"]].to_csv(drift10_samples_path(), index=False,
-                                                                   encoding="utf-8-sig", compression="gzip")
+    p10 = mark_hits(p10, payout)
+    ht10 = hit_table(p10, "10分前")
+    _show_hits(ht10, "10分前")
+    ht10.to_csv(raceday_dir() / "drift10_hit_table.csv", index=False, encoding="utf-8-sig")
+    p10[SAMPLE_COLUMNS].to_csv(drift10_samples_path(), index=False, encoding="utf-8-sig", compression="gzip")
     cmp = drift_compare(pairs, p10)
     print(f"\n=== v19：同じ組で 20分前 と 10分前 を並べる（{p10['レースID'].nunique()} レースに10分前のオッズ。両方ある組だけ。"
           "帯は20分前のオッズで） ===")
@@ -2536,7 +2632,15 @@ def _cmd_drift(args) -> int:
         print(f"\n■ 最終の時刻の決め方の 1（重賞・10〜300倍・4券種まとめ・{chk['組の数']:,} 組・{chk['レース数']} レース）："
               f"確定でも届く割合 20分前 {chk['20分前']:.1%} → 10分前 {chk['10分前']:.1%} → "
               + ("満たす（10分前のほうが高い）" if chk["満たす"] else "満たさない"))
-    print(f"保存: {raceday_dir() / 'drift_compare_10.csv'}・{drift10_samples_path()}")
+    if "当たり" in p10.columns and p10["当たり"].any():         # 参考：当たった組の「確定でも届く割合」を 20分前・10分前で
+        m = pairs.loc[pairs["当たり"].astype(bool), ["レースID", "券種", "組", "確定でも届く", "区分"]].merge(
+            p10.loc[p10["当たり"].astype(bool), ["レースID", "券種", "組", "確定でも届く"]], on=["レースID", "券種", "組"],
+            suffixes=("（20分前）", "（10分前）"))
+        if not m.empty:
+            print("\n（参考・決め方には使わない）当たった組の「確定でも届く割合」：同じ組で 20分前 → 10分前")
+            for grp, g in m.groupby("区分"):
+                print(f"  {grp}：{len(g)} 組　{g['確定でも届く（20分前）'].mean():.1%} → {g['確定でも届く（10分前）'].mean():.1%}")
+    print(f"保存: {raceday_dir() / 'drift_compare_10.csv'}・{drift10_samples_path()}・drift_hit_table.csv・drift10_hit_table.csv")
     return 0
 
 
