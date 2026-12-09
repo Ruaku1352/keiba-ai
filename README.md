@@ -244,6 +244,7 @@ py -m pytest -q
 | ファイル | 内容 |
 |---|---|
 | [docs/commands.md](docs/commands.md) | コマンドの一覧 |
+| [docs/ledger.md](docs/ledger.md) | 試した案ごとの結果の一覧（`py -m src.ledger` で保存した結果から作る） |
 | [docs/v1_kaggle_baseline.md](docs/v1_kaggle_baseline.md) | Kaggle データでの土台：リークのない特徴量、回収率評価 |
 | [docs/v2_hot_hits.md](docs/v2_hot_hits.md) | 目的を達成率に変更。脚質・ペース、3連単の検証 |
 | [docs/v3_race_selection.md](docs/v3_race_selection.md) | レースの選別、グレード別、熱い基準の感度 |

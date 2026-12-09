@@ -67,6 +67,10 @@
 
 ウェブアプリ（Apps Script）の設定は [v17_webapp.md](v17_webapp.md)。
 
+## 試した案の一覧：`src.ledger`
+
+`py -m src.ledger`：保存した結果のファイルから、試した案ごとの結果の一覧を作る（計算はやり直さない）。[ledger.md](ledger.md)
+
 ## テスト
 
 `py -m pytest -q`（418 passed, 7 skipped。JRA-VAN の SDK が無い環境での件数）
